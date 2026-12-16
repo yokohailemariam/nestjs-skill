@@ -1,0 +1,211 @@
+# Golden examples
+
+These show the required **shape**, not exact APIs. Adapt decorators, auth helpers, the ORM, the transaction pattern and the error format to the repository and installed versions. Examples use Express and Prisma; apply the same checks with other platforms and ORMs.
+
+## 1. Global deny-by-default auth guard with explicit public routes
+
+```ts
+// common/auth/public.decorator.ts
+import { SetMetadata } from "@nestjs/common";
+export const IS_PUBLIC = "isPublic";
+export const Public = () => SetMetadata(IS_PUBLIC, true);
+
+// common/auth/auth.guard.ts
+@Injectable()
+export class AuthGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector, private readonly tokens: TokenVerifier) {}
+
+  async canActivate(ctx: ExecutionContext): Promise<boolean> {
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, [ctx.getHandler(), ctx.getClass()]);
+    if (isPublic) return true;
+
+    const req = ctx.switchToHttp().getRequest<Request & { principal?: Principal }>();
+    const token = extractBearer(req.headers.authorization);
+    if (!token) throw new UnauthorizedException();
+
+    // Verifies signature, pinned algorithms, exp/nbf, iss and aud.
+    req.principal = await this.tokens.verify(token); // { userId, tenantId, permissions }
+    return true;
+  }
+}
+
+// app.module.ts: provider form applies in tests and hybrid apps too
+providers: [{ provide: APP_GUARD, useClass: AuthGuard }, { provide: APP_GUARD, useClass: PermissionsGuard }]
+```
+
+## 2. Thin controller, strict DTO, record-level authorization, idempotent transactional write
+
+```ts
+// invoices/interface/dto/pay-invoice.dto.ts
+export class PayInvoiceDto {
+  @IsUUID() operationKey!: string;           // generated once per user intent; reused on retry
+  @IsInt() @Min(0) expectedVersion!: number; // optimistic locking
+  // No tenantId, amount or status: those are server-owned.
+}
+
+// invoices/interface/invoices.controller.ts
+@Controller({ path: "invoices", version: "1" })
+export class InvoicesController {
+  constructor(private readonly payInvoice: PayInvoiceService) {}
+
+  @Post(":id/pay")
+  @RequirePermissions("invoice:pay") // route-level check in PermissionsGuard
+  @HttpCode(200)
+  async pay(
+    @Param("id", new ParseUUIDPipe()) id: string,
+    @Body() dto: PayInvoiceDto,              // global ValidationPipe: whitelist + forbidNonWhitelisted + transform
+    @CurrentPrincipal() principal: Principal,
+  ): Promise<InvoiceResponse> {
+    const invoice = await this.payInvoice.execute({ principal, invoiceId: id, ...dto });
+    return toInvoiceResponse(invoice);
+  }
+}
+
+// invoices/application/pay-invoice.service.ts
+@Injectable()
+export class PayInvoiceService {
+  constructor(private readonly prisma: PrismaService, private readonly outbox: OutboxWriter) {}
+
+  async execute(cmd: { principal: Principal; invoiceId: string; operationKey: string; expectedVersion: number }) {
+    const { principal } = cmd;
+
+    return this.prisma.$transaction(async (tx) => {
+      // Replay: same key returns the original result; same key + different payload is a conflict.
+      const prior = await tx.operation.findUnique({
+        where: { tenantId_key: { tenantId: principal.tenantId, key: cmd.operationKey } },
+      });
+      if (prior) {
+        if (prior.requestHash !== hashRequest(cmd)) throw new IdempotencyKeyConflictError();
+        return tx.invoice.findUniqueOrThrow({ where: { id: prior.resourceId } });
+      }
+
+      // Tenant-scoped load: another tenant's ID behaves like a missing one.
+      const invoice = await tx.invoice.findFirst({ where: { id: cmd.invoiceId, tenantId: principal.tenantId } });
+      if (!invoice) throw new InvoiceNotFoundError();
+      if (!canPayInvoice(principal, invoice)) throw new ForbiddenActionError(); // record-level policy
+
+      // Atomic conditional update: version check prevents lost updates and double payment.
+      const updated = await tx.invoice.updateMany({
+        where: { id: invoice.id, tenantId: principal.tenantId, version: cmd.expectedVersion, status: "open" },
+        data: { status: "paid", paidAt: new Date(), version: { increment: 1 } },
+      });
+      if (updated.count === 0) throw new InvoiceVersionConflictError();
+
+      // Unique (tenantId, key) constraint makes concurrent duplicates fail instead of double-applying.
+      await tx.operation.create({
+        data: { tenantId: principal.tenantId, key: cmd.operationKey, requestHash: hashRequest(cmd), resourceId: invoice.id },
+      });
+
+      // Side effects go to the outbox inside the same transaction; a relay publishes after commit.
+      await this.outbox.add(tx, { type: "invoice.paid.v1", tenantId: principal.tenantId, invoiceId: invoice.id });
+
+      return tx.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
+    });
+  }
+}
+```
+
+Domain errors (`InvoiceNotFoundError`, `ForbiddenActionError`, `InvoiceVersionConflictError`, `IdempotencyKeyConflictError`) are mapped to 404 / 404-or-403 / 409 / 409 by the global exception filter (example 4), not thrown as `HttpException` from the service.
+
+## 3. Response mapping: never return the entity
+
+```ts
+// invoices/interface/dto/invoice.response.ts
+export class InvoiceResponse {
+  @ApiProperty() id!: string;
+  @ApiProperty() number!: string;
+  @ApiProperty({ enum: ["draft", "open", "paid", "void"] }) status!: InvoiceStatus;
+  @ApiProperty({ description: "Integer minor units" }) amountMinor!: number;
+  @ApiProperty({ example: "ETB" }) currency!: string;
+  @ApiProperty({ format: "date" }) dueDate!: string; // "YYYY-MM-DD"
+  @ApiProperty() version!: number;
+}
+
+export function toInvoiceResponse(row: Invoice): InvoiceResponse {
+  return {
+    id: row.id,
+    number: row.number,
+    status: row.status,
+    amountMinor: row.amountMinor,
+    currency: row.currency,
+    dueDate: formatCalendarDate(row.dueDate),
+    version: row.version,
+    // Deliberately omitted: tenantId, internal notes, customer tax ID,
+    // payment provider references, audit and soft-delete fields.
+  };
+}
+```
+
+## 4. Global exception filter with a stable error shape
+
+```ts
+@Catch()
+export class AppExceptionFilter implements ExceptionFilter {
+  constructor(private readonly logger: PinoLogger, private readonly cls: ClsService) {}
+
+  catch(exception: unknown, host: ArgumentsHost) {
+    const res = host.switchToHttp().getResponse<Response>();
+    const correlationId = this.cls.getId();
+    const { status, code, message, errors } = mapError(exception);
+    // mapError: domain errors → 4xx with stable codes; HttpException (incl. validation) → its status;
+    // anything else → 500 "internal_error" with a generic message.
+
+    if (status >= 500) this.logger.error({ err: exception, correlationId }, "unhandled error"); // logged once, here
+    res.status(status).type("application/problem+json").json({
+      type: `https://errors.example.com/${code}`, // use the repo's convention
+      title: message,
+      status,
+      code,
+      errors,          // field errors for validation only
+      correlationId,   // never stack traces, SQL or upstream bodies
+    });
+  }
+}
+```
+
+## 5. Webhook: raw-body signature, replay protection, async processing
+
+```ts
+// main.ts
+const app = await NestFactory.create(AppModule, { rawBody: true });
+
+// payments/interface/provider-webhook.controller.ts
+@Controller("webhooks/provider")
+export class ProviderWebhookController {
+  constructor(private readonly verifier: ProviderSignatureVerifier, private readonly inbox: WebhookInbox) {}
+
+  @Public() // the signature is the authentication for this route
+  @Post()
+  @HttpCode(200)
+  async receive(@Req() req: RawBodyRequest<Request>, @Headers("provider-signature") signature?: string) {
+    if (!req.rawBody || !signature) throw new BadRequestException();
+
+    // Verifies HMAC over the exact raw bytes and rejects stale timestamps.
+    const event = this.verifier.verifyAndParse(req.rawBody, signature); // throws on failure
+    // Unique constraint on provider event ID: duplicates are acknowledged and ignored.
+    const inserted = await this.inbox.saveOnce(event.id, event.type, event.payload);
+    if (inserted) await this.inbox.enqueueProcessing(event.id); // job is idempotent too
+    return { received: true };
+  }
+}
+```
+
+## 6. Idempotent job handler
+
+```ts
+@Processor("invoice-emails")
+export class InvoicePaidEmailProcessor extends WorkerHost {
+  constructor(private readonly repo: InvoiceRepository, private readonly mailer: Mailer, private readonly sent: SentLog) {}
+
+  async process(job: Job<{ tenantId: string; invoiceId: string; eventId: string }>) {
+    // Payload holds IDs only; re-read current state.
+    const invoice = await this.repo.findById(job.data.tenantId, job.data.invoiceId);
+    if (!invoice || invoice.status !== "paid") return; // state changed: nothing to do
+
+    // Dedupe by event ID so a retry after a crash doesn't send twice.
+    if (!(await this.sent.claim(job.data.eventId))) return;
+    await this.mailer.sendInvoicePaid(invoice, { idempotencyKey: job.data.eventId });
+  }
+}
+// Registered with bounded attempts, exponential backoff and a monitored failed-job path.
+```

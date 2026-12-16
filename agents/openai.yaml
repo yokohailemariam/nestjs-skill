@@ -1,0 +1,14 @@
+interface:
+  display_name: Enterprise NestJS API
+  short_description: Build and review production NestJS and TypeScript backends
+  default_prompt: Use $enterprise-nestjs-api to implement or review this NestJS change
+    and verify the affected flows.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
