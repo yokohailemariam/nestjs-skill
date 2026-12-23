@@ -1,7 +1,5 @@
 # Security and privacy
 
-Every rule in the Security sections is **MUST** unless it is marked **SHOULD**.
-
 ## Authentication
 
 - Register authentication as a global guard (`APP_GUARD`) that denies by default. Mark intentionally anonymous routes with an explicit decorator (e.g. `@Public()`), and review every use of it.
@@ -16,14 +14,12 @@ Every rule in the Security sections is **MUST** unless it is marked **SHOULD**.
 
 - Enforce two layers: route-level (guards with roles/permissions metadata) and record-level (in the service, after loading the record). A guard cannot see the record, so it cannot prevent IDOR alone.
 - Use the repo's policy mechanism (CASL, a policy service, or domain policy functions). Keep policies in one place and test them directly.
-- Derive tenant from the authenticated principal. A client-supplied tenant header or param may select among the principal's tenants only after a membership check.
-- Load tenant-owned records scoped by tenant, so a foreign ID behaves like a missing one (404).
+- A client-supplied tenant header or param may select among the principal's tenants only after a membership check.
 - Apply the same checks to every transport: REST, GraphQL resolvers and fields, WebSocket gateways, message handlers, and scheduled or queued jobs acting on behalf of a user.
 - Service-to-service calls authenticate too (mTLS, signed tokens, or the platform's identity). Internal network location is not authorization.
 
 ## Input, output and injection
 
-- Validate and constrain all input (see api.md). Reject unknown fields to prevent mass assignment.
 - Parameterized queries only (see data.md). No string-built SQL, shell commands, regexes from user input, or template evaluation.
 - Guard against prototype pollution: never deep-merge untrusted objects into config or defaults.
 - SSRF: for any user-influenced outbound URL, allow-list hosts and schemes, resolve and block private, loopback and link-local ranges (including after redirects), and disable or limit redirects.
@@ -46,7 +42,7 @@ Every rule in the Security sections is **MUST** unless it is marked **SHOULD**.
 
 ## Supply chain
 
-- Commit the lockfile. Add no dependency without a clear need. Prefer well-maintained packages.
+- Prefer well-maintained packages.
 - Run configured dependency audits for dependency changes and as required by CI. Treat security releases of Nest, the HTTP platform, the ORM and auth libraries as urgent.
 
 ## Logging hygiene
@@ -56,6 +52,5 @@ Every rule in the Security sections is **MUST** unless it is marked **SHOULD**.
 # Privacy, compliance and audit
 
 - **SHOULD** collect and store only the data a feature needs.
-- **SHOULD** follow defined retention rules, and support data export and deletion where required.
 - **SHOULD** encrypt highly sensitive fields at rest (application-level or column-level) where policy requires it.
 - **SHOULD** audit-log security-relevant and regulated actions (logins, permission changes, financial operations, data exports, admin actions): actor ID, tenant ID, action, resource ID, time, outcome and correlation ID, in an append-only, access-restricted sink.

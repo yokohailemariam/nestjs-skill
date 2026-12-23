@@ -2,16 +2,16 @@
 
 ## Ground rules
 
-- **MUST** use repository fixtures, isolated test databases (e.g. Testcontainers or a disposable schema) and test accounts.
-- **MUST NOT** cause live payments, real notifications (email, SMS, push) or production data changes.
-- **MUST** for a blocked test, record the command or step, the reason, and the remaining uncertainty.
-- **MUST** state that a mock establishes behavior against the fixture only, not against the real service or database.
+- Use repository fixtures, isolated test databases (e.g. Testcontainers or a disposable schema) and test accounts.
+- Never cause live payments, real notifications (email, SMS, push) or production data changes.
+- Record, for a blocked test, the command or step, the reason, and the remaining uncertainty.
+- State that a mock establishes behavior against the fixture only, not against the real service or database.
 - **SHOULD** test through Nest's testing module (`Test.createTestingModule`) with `overrideProvider` for external adapters, and through HTTP with `supertest` (or Fastify `inject`) for e2e, bootstrapping the same global pipes, guards and filters as production.
 - **SHOULD** prefer integration tests against a real database engine over ORM mocks for queries, transactions and constraints.
 
 ## Evidence by change type
 
-**MUST** collect the evidence for every row that matches the change. Combine rows for mixed changes.
+Collect the evidence for every row that matches the change. Combine rows for mixed changes.
 
 | Change | Evidence to collect |
 |---|---|

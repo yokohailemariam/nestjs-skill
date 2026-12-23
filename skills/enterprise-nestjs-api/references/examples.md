@@ -61,51 +61,72 @@ export class InvoicesController {
   }
 }
 
-// invoices/application/pay-invoice.service.ts
+// common/idempotency/idempotency.service.ts: shared by every consequential write
+@Injectable()
+export class IdempotencyService {
+  // Runs `work` once per key and returns the affected resource's ID. A replay returns the original ID.
+  async once(
+    tx: Prisma.TransactionClient,
+    op: { tenantId: string; key: string; request: object },
+    work: () => Promise<string>,
+  ): Promise<string> {
+    const requestHash = hashRequest(op.request);
+    const prior = await tx.operation.findUnique({
+      where: { tenantId_key: { tenantId: op.tenantId, key: op.key } },
+    });
+    if (prior) {
+      if (prior.requestHash !== requestHash) throw new IdempotencyKeyConflictError();
+      return prior.resourceId;
+    }
+
+    const resourceId = await work();
+    // Unique (tenantId, key): a concurrent duplicate fails and rolls back; its retry gets the replay.
+    await tx.operation.create({ data: { tenantId: op.tenantId, key: op.key, requestHash, resourceId } });
+    return resourceId;
+  }
+}
+
+// invoices/application/pay-invoice.service.ts: only invoice rules live here
 @Injectable()
 export class PayInvoiceService {
-  constructor(private readonly prisma: PrismaService, private readonly outbox: OutboxWriter) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly idempotency: IdempotencyService,
+    private readonly outbox: OutboxWriter,
+  ) {}
 
   async execute(cmd: { principal: Principal; invoiceId: string; operationKey: string; expectedVersion: number }) {
-    const { principal } = cmd;
+    const { principal, invoiceId, operationKey, expectedVersion } = cmd;
+    const { tenantId } = principal;
 
     return this.prisma.$transaction(async (tx) => {
-      // Replay: same key returns the original result; same key + different payload is a conflict.
-      const prior = await tx.operation.findUnique({
-        where: { tenantId_key: { tenantId: principal.tenantId, key: cmd.operationKey } },
-      });
-      if (prior) {
-        if (prior.requestHash !== hashRequest(cmd)) throw new IdempotencyKeyConflictError();
-        return tx.invoice.findUniqueOrThrow({ where: { id: prior.resourceId } });
-      }
-
       // Tenant-scoped load: another tenant's ID behaves like a missing one.
-      const invoice = await tx.invoice.findFirst({ where: { id: cmd.invoiceId, tenantId: principal.tenantId } });
+      const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, tenantId } });
       if (!invoice) throw new InvoiceNotFoundError();
-      if (!canPayInvoice(principal, invoice)) throw new ForbiddenActionError(); // record-level policy
+      // Record-level policy, checked on replays too. It covers who may pay, not invoice status.
+      if (!canPayInvoice(principal, invoice)) throw new ForbiddenActionError();
 
-      // Atomic conditional update: version check prevents lost updates and double payment.
-      const updated = await tx.invoice.updateMany({
-        where: { id: invoice.id, tenantId: principal.tenantId, version: cmd.expectedVersion, status: "open" },
-        data: { status: "paid", paidAt: new Date(), version: { increment: 1 } },
+      const request = { action: "invoice.pay", invoiceId, expectedVersion };
+      const paidId = await this.idempotency.once(tx, { tenantId, key: operationKey, request }, async () => {
+        // Atomic conditional update: version check prevents lost updates and double payment.
+        const updated = await tx.invoice.updateMany({
+          where: { id: invoiceId, tenantId, version: expectedVersion, status: "open" },
+          data: { status: "paid", paidAt: new Date(), version: { increment: 1 } },
+        });
+        if (updated.count === 0) throw new InvoiceVersionConflictError();
+
+        // Side effects go to the outbox inside the same transaction; a relay publishes after commit.
+        await this.outbox.add(tx, { type: "invoice.paid.v1", tenantId, invoiceId });
+        return invoiceId;
       });
-      if (updated.count === 0) throw new InvoiceVersionConflictError();
 
-      // Unique (tenantId, key) constraint makes concurrent duplicates fail instead of double-applying.
-      await tx.operation.create({
-        data: { tenantId: principal.tenantId, key: cmd.operationKey, requestHash: hashRequest(cmd), resourceId: invoice.id },
-      });
-
-      // Side effects go to the outbox inside the same transaction; a relay publishes after commit.
-      await this.outbox.add(tx, { type: "invoice.paid.v1", tenantId: principal.tenantId, invoiceId: invoice.id });
-
-      return tx.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
+      return tx.invoice.findUniqueOrThrow({ where: { id: paidId } });
     });
   }
 }
 ```
 
-Domain errors (`InvoiceNotFoundError`, `ForbiddenActionError`, `InvoiceVersionConflictError`, `IdempotencyKeyConflictError`) are mapped to 404 / 404-or-403 / 409 / 409 by the global exception filter (example 4), not thrown as `HttpException` from the service.
+Domain errors (`InvoiceNotFoundError`, `ForbiddenActionError`, `InvoiceVersionConflictError`, `IdempotencyKeyConflictError`) are mapped to 404 / 404-or-403 / 409 / 409 by the global exception filter (example 4), as is the unique violation from a concurrent duplicate (409).
 
 ## 3. Response mapping: never return the entity
 
@@ -182,9 +203,10 @@ export class ProviderWebhookController {
 
     // Verifies HMAC over the exact raw bytes and rejects stale timestamps.
     const event = this.verifier.verifyAndParse(req.rawBody, signature); // throws on failure
-    // Unique constraint on provider event ID: duplicates are acknowledged and ignored.
-    const inserted = await this.inbox.saveOnce(event.id, event.type, event.payload);
-    if (inserted) await this.inbox.enqueueProcessing(event.id); // job is idempotent too
+    // Unique constraint on provider event ID: a duplicate is not stored twice.
+    await this.inbox.saveOnce(event.id, event.type, event.payload);
+    // Enqueue on duplicates too, so a redelivery recovers from a crash after the save. The job is idempotent.
+    await this.inbox.enqueueProcessing(event.id);
     return { received: true };
   }
 }
@@ -202,9 +224,10 @@ export class InvoicePaidEmailProcessor extends WorkerHost {
     const invoice = await this.repo.findById(job.data.tenantId, job.data.invoiceId);
     if (!invoice || invoice.status !== "paid") return; // state changed: nothing to do
 
-    // Dedupe by event ID so a retry after a crash doesn't send twice.
-    if (!(await this.sent.claim(job.data.eventId))) return;
+    if (await this.sent.has(job.data.eventId)) return;
+    // Record after sending, so a crash never loses the email. The provider's idempotency key covers a resend.
     await this.mailer.sendInvoicePaid(invoice, { idempotencyKey: job.data.eventId });
+    await this.sent.record(job.data.eventId);
   }
 }
 // Registered with bounded attempts, exponential backoff and a monitored failed-job path.
